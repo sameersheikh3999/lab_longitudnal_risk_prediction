@@ -4,6 +4,7 @@ import re
 from collections import defaultdict
 from datetime import datetime
 
+import numpy as np
 import torch
 from PIL import Image
 from torch.utils.data import Dataset

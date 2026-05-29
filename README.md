@@ -129,6 +129,76 @@ Run `scripts/test_MammoRegNet.sh`
 Run `scripts/test_risk_NoAlign.sh`, `scripts/test_risk_FeatAlign.sh`, `scripts/test_risk_FeatAlignReg.sh`, `scripts/test_risk_ImgAlign.sh`, and `scripts/test_risk_ImgFeatAlign.sh`
 
 
+## Recent training improvements (Apr 2026)
+The risk prediction pipeline now includes practical updates to improve validation stability and C-index optimization:
+
+### 1) Deterministic validation/test pair selection
+- Updated:
+  - `src/dataloaders/risk_prediction/dataset_embed.py`
+  - `src/dataloaders/risk_prediction/dataset_csaw.py`
+- Behavior:
+  - `train`: still samples prior/current pairs stochastically for regularization.
+  - `val` and `test`: now use deterministic consecutive pairs from the indexed split.
+- Why:
+  - Validation/test metrics are now comparable across epochs/runs instead of changing due to random pair sampling.
+
+### 2) Weighted fused/cur/prior risk loss
+- Updated:
+  - `src/train/main_train_risk_prediction.py`
+  - `src/train/train_risk_prediction.py`
+- Added CLI arguments:
+  - `--risk_weight_fused` (default `1.0`)
+  - `--risk_weight_cur` (default `0.2`)
+  - `--risk_weight_pri` (default `0.2`)
+- Why:
+  - Gives more optimization focus to fused prediction (main target for model selection/C-index).
+
+### 3) Optional pairwise ranking loss (C-index oriented)
+- Updated:
+  - `src/train/train_risk_prediction.py`
+- Added CLI arguments:
+  - `--rank_loss_weight` (default `0.0`, disabled)
+  - `--rank_margin` (default `0.0`)
+- Behavior:
+  - When enabled, a pairwise hinge ranking loss on fused risk score is added to BCE.
+  - Comparable pairs are built where one sample has an observed earlier event.
+- Why:
+  - BCE alone is not directly aligned with ranking metrics; this term can improve C-index.
+
+### 4) Suggested run settings
+- Strong baseline:
+  - `--risk_weight_fused 1.0 --risk_weight_cur 0.2 --risk_weight_pri 0.2 --rank_loss_weight 0.0`
+- Ranking-enabled trial:
+  - `--risk_weight_fused 1.0 --risk_weight_cur 0.2 --risk_weight_pri 0.2 --rank_loss_weight 0.05 --rank_margin 0.0`
+- If ranking term is unstable, reduce to:
+  - `--rank_loss_weight 0.01`
+
+### 5) What to compare after these updates
+- Compare old vs new by:
+  - best validation C-index
+  - gap between train and validation C-index
+  - epoch-to-epoch variance in validation metrics
+- Expectation:
+  - Lower metric noise and more reliable model selection from validation.
+
+### 6) ROI branch (temporal salience) — extended pipeline (Apr 2026)
+
+When `--use_roi_branch True` with `--use_img_alignment True`, the model builds **top-K spatial ROIs** from the longitudinal difference map, encodes aligned patch pairs, pools them, and concatenates the result into the **fused** risk head (alongside global features). The following options add behavior beyond the original mean-abs-diff salience + mean patch fusion:
+
+| CLI | Purpose |
+| ----- | ----- |
+| `--roi_importance_mode` | **`diff_abs_mean`** (default): channel-mean absolute difference — matches the first ROI implementation. **`diff_sq_mean`**: emphasizes larger discrepancies. **`diff_times_structure`**: salience is proportional to temporal difference times absolute current appearance so ROIs favor regions where both anatomy and change are strong (image or feature map, depending on `--roi_from_feature`). |
+| `--roi_pair_encoding` | **`mean`**: average current vs warped patch embeddings (baseline). **`delta_cat`**: concatenate `[e_cur; e_warp − e_cur]` and linearly project to 512-d so the fused representation stresses **local longitudinal change** within each ROI. |
+| `--roi_time_conditioning` | **`True`**: apply a light FiLM-style scale/shift to the **pooled ROI vector** from `time_gap` (years between exams), so ROI aggregation can depend on spacing between mammograms. |
+
+**Checkpoint compatibility:** Defaults (`diff_abs_mean`, `mean`, `False`) keep the same trainable layout as before (attention logits over ROIs unchanged). Enabling `delta_cat` or `time_conditioning` introduces **new parameters**; match these flags when loading weights (or use `strict=False` only if you intentionally transfer partial checkpoints).
+
+### 7) Validation metrics: C-index vs yearly AUC (ImgAlign training CSV / W&B)
+
+Image-alignment training logs **Uno IPCW C-index** over the full discrete risk trajectory (same as evaluation code using `concordance_index_ipcw`), plus **landmark / cumulative-incidence style AUC per follow-up year** (years 1–5) via `compute_auc_x_year_auc`.
+
+Additionally, each epoch records **`auc_macro_mean`**: the mean of yearly AUC values that could be computed numerically (ignores years reported as `NA` when the validation fold has too few positives). This gives a single scalar summary complementary to the headline **validation C-index** (CSV column `auc_macro_mean`, W&B metric `Validation macro mean AUC`).
+
 
  
 

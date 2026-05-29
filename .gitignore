@@ -1,0 +1,96 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+*.cover
+
+# --- Virtual environments ---
+.venv/
+venv/
+ENV/
+env/
+.env
+.env.*
+!.env.example
+
+# --- Jupyter ---
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# --- IDE / editor ---
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# --- Weights & checkpoints (large binaries) ---
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+*.pb
+
+# --- Training / experiment outputs ---
+runs/
+wandb/
+lightning_logs/
+tensorboard/
+outputs/
+logs/
+*.log
+
+# --- Dataset & preprocessed images (do not push to GitHub) ---
+data_root/
+data/
+images/
+*.dcm
+*.DCM
+
+# --- Large or local-only exports (regenerate with scripts/) ---
+*_old.csv
+
+# --- Optional: keep run configs only (uncomment to track small JSON configs)
+# runs/**
+# !runs/**/config.json
+# !runs/**/*_metadata.json
+
+# --- Secrets ---
+credentials.json
+*.pem
+id_rsa*
+
+# --- Cursor / local tooling (optional local state) ---
+.cursor/

@@ -99,8 +99,12 @@ class BreastCancerRiskDatasetCSAWCC(Dataset):
                 f"Not enough images for patient {patient_id} and view {view_images[0][1]}."
             )
 
-        # Randomly select an image index ensuring a previous image exists
-        selected_idx = random.randint(1, len(view_images) - 1)
+        # Use stochastic pair sampling only during training.
+        # Keep val/test deterministic so C-index and AUC are comparable across epochs/runs.
+        if str(self.mode).lower() == "train":
+            selected_idx = random.randint(1, len(view_images) - 1)
+        else:
+            selected_idx = image_idx + 1
         selected_image = view_images[selected_idx]  # Current image info
         previous_image = view_images[selected_idx - 1]  # Prior image info
 

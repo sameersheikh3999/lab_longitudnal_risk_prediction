@@ -18,21 +18,48 @@ def imgunit16(img):
     return mammogram_scaled
 
 
+def map_density(value):
+    if value == 1:
+        return "A"
+    if value == 2:
+        return "B"
+    if value == 3:
+        return "C"
+    if value == 4:
+        return "D"
+    return "NA"
+
+
 class BreastCancerRiskDataset(Dataset):
 
-    def __init__(self, csv_file, image_dir, mode, transforms=None, n_years=5):
+    def __init__(
+        self,
+        csv_file,
+        image_dir,
+        mode,
+        transforms=None,
+        n_years=5,
+        return_contralateral_asymmetry=False,
+    ):
         """
         Args:
             csv_file (str): Path to the CSV file containing patient data.
             image_dir (str): Directory containing mammogram images.
             transform (callable, optional): Optional transform to be applied on an image.
             n_years (int): Number of years for risk prediction (default: 5).
+            return_contralateral_asymmetry: If True, add optional paired contralateral breast
+                image (same exam date / view) for bilateral asymmetry modules; zeros + mask 0 if missing.
         """
         self.data = pd.read_csv(csv_file, low_memory=False)
+        # Keep date format aligned with image filename token: YYYY-MM-DD.
+        self.data["study_date_anon"] = pd.to_datetime(
+            self.data["study_date_anon"], errors="coerce"
+        ).dt.strftime("%Y-%m-%d")
         self.data_dir = image_dir
         self.transform = transforms
         self.n_years = n_years
         self.mode = mode
+        self.return_contralateral_asymmetry = bool(return_contralateral_asymmetry)
         self.image_data = self._load_image_data()
         # Precompute the patient-view pairs once during initialization
         self.patient_view_pairs = []
@@ -48,16 +75,7 @@ class BreastCancerRiskDataset(Dataset):
         self.num_elements = len(self.patient_view_pairs)
 
     def map_density(self, value):
-        if value == 1:
-            return "A"
-        elif value == 2:
-            return "B"
-        elif value == 3:
-            return "C"
-        elif value == 4:
-            return "D"
-        else:
-            return "NA"
+        return map_density(value)
 
     def _load_image_data(self):
         """
@@ -77,11 +95,42 @@ class BreastCancerRiskDataset(Dataset):
                 patient_id = match.group(1)
                 view = match.group(2)
                 year = int(match.group(3))
-
-                # Store the filename with patient_id and view as the key
                 image_data[(patient_id, view)].append((filename, year))
 
         return image_data
+
+    def _tensor_from_png_path(self, path: str):
+        pil = Image.open(path)
+        arr = np.array(pil)
+        arr = imgunit16(arr)
+        arr = (arr - 7047.99) / 12005.5
+        return torch.from_numpy(arr).unsqueeze(0).to(torch.float16)
+
+    def _find_contralateral_path(
+        self,
+        patient_id: str,
+        laterality: str,
+        view: str,
+        study_date_token: str,
+    ):
+        """Return (absolute_path_or_None, valid bool)."""
+        alt = None
+        if str(laterality).upper() == "L":
+            alt = "R"
+        elif str(laterality).upper() == "R":
+            alt = "L"
+        folder = os.path.join(self.data_dir, self.mode).replace("\\", "/")
+        if alt is None or not os.path.isdir(folder):
+            return None, False
+        prefix = f"{patient_id}_{alt}_{view}_{study_date_token}_"
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return None, False
+        for fn in names:
+            if fn.startswith(prefix) and fn.lower().endswith(".png"):
+                return os.path.join(folder, fn), True
+        return None, False
 
     def __len__(self):
         return self.num_elements
@@ -127,7 +176,6 @@ class BreastCancerRiskDataset(Dataset):
 
         # Compute time gap capped at 5 years
         time_gap = abs(current_year.year - previous_year.year)
-        time_gap = min(time_gap, 5)
 
         # Construct full paths
         current_image_path = os.path.join(self.data_dir, self.mode, current_image_file)
@@ -164,10 +212,8 @@ class BreastCancerRiskDataset(Dataset):
         image_laterality_prior = parts_prior[1]
         view_prior = parts_prior[2]
 
-        # Ensure 'study_date_anon' and study dates are datetime objects
-        self.data["study_date_anon"] = pd.to_datetime(self.data["study_date_anon"], format="%Y-%m-%d")
-        study_date = pd.to_datetime(current_year, format="%Y-%m-%d")
-        study_date_prior = pd.to_datetime(previous_year, format="%Y-%m-%d")
+        study_date = current_image_file.split("_")[3]
+        study_date_prior = previous_image_file.split("_")[3]
 
         # Find corresponding rows in the CSV for current and prior images
         matching_row = self.data[
@@ -260,5 +306,19 @@ class BreastCancerRiskDataset(Dataset):
             "target_prior": target_prior,
             "density": density,
         }
+        if self.return_contralateral_asymmetry:
+            cpath, cvalid = self._find_contralateral_path(
+                patient_id, image_laterality, view, study_date
+            )
+            if cvalid and cpath:
+                ctensor = self._tensor_from_png_path(cpath)
+                if self.transform is not None:
+                    ctensor = self.transform(ctensor.to(torch.float32)).squeeze(0)
+                else:
+                    ctensor = ctensor.squeeze(0) if ctensor.dim() == 4 else ctensor
+            else:
+                ctensor = torch.zeros_like(current_image)
+            data["contralateral_image"] = ctensor
+            data["asymmetry_valid"] = torch.tensor(1.0 if cvalid else 0.0, dtype=torch.float32)
         return data
 

@@ -1,19 +1,28 @@
+import time
+
+import torch
+import torch.nn.functional as F
+
 from src.models.MammoRegNet import MammoRegNet
 from src.models.model_combined_alignment_risk import (
-    CombinedAlignmentRiskModel, CombinedImgAlignmentRiskModel,
-    CombinedImgAlignmentRiskModel_downsample_img_deformation_field,
-    RiskModel_no_alignment)
+    CombinedAlignmentRiskModel,
+    RiskModelNoAlignment,
+)
+from src.risk.risk_ablation_config import RiskAblationConfig
+from src.risk.risk_forward import forward_risk_model
+from src.risk.risk_model_factory import build_imgalign_risk_model
+from src.risk.risk_aggl_presets import AGGL_FORWARD_TYPES
 from src.utils.c_index import *
 from src.utils.utils import *
 
 
 def test_jointly_feat_alignment_risk(
-        test_loader,
-        device,
-        path_model,
-        out_dir,
-        path_logger,
-        no_feat_Alignment,
+    test_loader,
+    device,
+    path_model,
+    out_dir,
+    path_logger,
+    no_feat_Alignment,
 ):
     """
     Evaluate a risk prediction model (with or without feature alignment) on the test set.
@@ -32,14 +41,13 @@ def test_jointly_feat_alignment_risk(
     logger = create_logger(path_logger)
     print("[INFO] Loading trained risk model...")
 
-    model_cls = RiskModel_no_alignment if no_feat_Alignment == "True" else CombinedAlignmentRiskModel
+    model_cls = RiskModelNoAlignment if no_feat_Alignment == "True" else CombinedAlignmentRiskModel
     model_risk = model_cls(num_years=5)
     model_risk.load_state_dict(torch.load(path_model, map_location=device))
     model_risk.to(device).eval()
 
     print("[INFO] Evaluating on test dataset...")
 
-    # Tracking variables
     predictions, event_times, event_observed, density_categories = [], [], [], []
     njd_values, test_running_njd_value = [], 0.0
     counter = 0
@@ -48,7 +56,6 @@ def test_jointly_feat_alignment_risk(
         for batch in test_loader:
             torch.cuda.empty_cache()
 
-            # Get inputs
             img_curr = batch["current_image"].to(device, dtype=torch.float32)
             img_prev = batch["previous_image"].to(device, dtype=torch.float32)
             time_gap = batch["time_gap"].to(device)
@@ -56,17 +63,14 @@ def test_jointly_feat_alignment_risk(
             event_obs = batch["event_observed"].to(device, dtype=torch.float32)
             density = batch["density"]
 
-            # Forward pass
             output = model_risk(img_curr, img_prev, time_gap)
             risk_pred = output["risk_prediction"]["pred_fused"]
 
-            # Store predictions and labels
             predictions.append(risk_pred.cpu().numpy())
             event_times.append(event_time.cpu().numpy())
             event_observed.append(event_obs.cpu().numpy())
             density_categories.append(density)
 
-            # Deformation field evaluation
             flow = output["deformation_field"]
 
             for i in range(flow.size(0)):
@@ -87,7 +91,6 @@ def test_jointly_feat_alignment_risk(
                     jac_det,
                 )
 
-    # --- Calculating metrics ---
     print("[INFO] Calculating metrics...")
 
     predictions = np.concatenate(predictions, axis=0)
@@ -95,28 +98,24 @@ def test_jointly_feat_alignment_risk(
     event_observed = np.concatenate(event_observed, axis=0)
     density_categories = np.concatenate(density_categories, axis=0)
 
-    # Censoring info
     censoring_dist = get_censoring_dist(event_times, event_observed)
 
-    # Compute C-index
     mean_c_index, c_index_ci = bootstrap_c_index(event_times, predictions, event_observed, censoring_dist)
 
-    # Compute yearly AUC
     auc_summary = bootstrap_auc(event_times, predictions, event_observed)
     auc_by_density = bootstrap_auc_by_density(event_times, predictions, event_observed, density_categories)
-    c_index_by_density = bootstrap_c_index_by_density(event_times, predictions, event_observed, density_categories,
-                                                      censoring_dist)
+    c_index_by_density = bootstrap_c_index_by_density(
+        event_times, predictions, event_observed, density_categories, censoring_dist
+    )
 
     auc_formatted = {
         f"{year}": {"Mean": mean_auc, "95% CI": ci}
         for year, (mean_auc, ci) in auc_summary.items()
     }
 
-    # Compute NJD
     mean_njd = test_running_njd_value / counter
     njd_ci = bootstrap_confidence_interval(np.array(njd_values))
 
-    # Compile results
     results = {
         "C-index": {"Mean": mean_c_index, "95% CI": c_index_ci},
         "Yearly AUCs": auc_formatted,
@@ -125,11 +124,11 @@ def test_jointly_feat_alignment_risk(
         "NJD": {"Mean": mean_njd, "95% CI": njd_ci},
     }
 
-    # Logging
     logger.info(f"[RESULTS] Evaluation Summary:\n{results}")
     print({"Results": results})
 
     return results
+
 
 def test_img_alignment_risk_pred_combined_train(
     test_loader,
@@ -139,108 +138,189 @@ def test_img_alignment_risk_pred_combined_train(
     path_logger,
     use_img_feat_alignment,
     dataset,
+    path_registration_ckpt=None,
+    use_roi_branch="False",
+    roi_topk=3,
+    roi_patch_size=64,
+    roi_from_feature="False",
+    diff_map_normalize="zscore",
+    roi_aggregation="attention",
+    roi_fused_mlp="True",
+    roi_importance_mode="diff_abs_mean",
+    roi_pair_encoding="mean",
+    roi_time_conditioning="False",
+    risk_model_type="classic",
+    aggl_roi_top_k=4,
+    aggl_roi_size=224,
+    aggl_lambda_pixel=1.0,
+    aggl_lambda_feature=0.0,
+    aggl_time_decay_gamma=0.5,
+    aggl_local_encoder_type="resnet18",
+    aggl_roi_pooling="attention",
+    aggl_use_roi="auto",
+    aggl_use_asymmetry="auto",
+    aggl_use_timedecay="auto",
+    save_deformation_plots: bool = True,
+    ablation_cfg: RiskAblationConfig | None = None,
+    use_multiview_bilateral: bool = False,
+    use_bilateral_asymmetry: bool = True,
+    use_density: bool = False,
 ):
-    """
-    Evaluate the trained image-level (optionally feature-enhanced) alignment + risk model.
-
-    Args:
-        test_loader: PyTorch DataLoader for the test set
-        device: Device for computation ('cuda' or 'cpu')
-        path_model: Path to the saved risk prediction model
-        out_dir: Directory to save visualization outputs
-        path_logger: Path for saving logs
-        use_img_feat_alignment: If "True", use image-feature combined model
-        dataset: 'CSAW' or 'EMBED' (for loading appropriate registration model)
-
-    Returns:
-        results: Dictionary containing C-index, AUCs, NJD, etc.
-    """
+    """Evaluate ImgAlign risk; ablation flags must match training (see config.json in run dir)."""
     logger = create_logger(path_logger)
-    print("[INFO] Loading trained registration and risk models...")
+    if ablation_cfg is None:
+        ablation_cfg = RiskAblationConfig(
+            use_roi_branch=use_roi_branch == "True",
+            use_multiview=use_multiview_bilateral,
+            use_bilateral_asymmetry=use_bilateral_asymmetry,
+            use_density=use_density,
+            risk_model_type=risk_model_type,
+            dataset=dataset,
+        )
+        ablation_cfg.validate()
 
-    # Load pretrained image-level registration model
+    for line in ablation_cfg.log_lines():
+        print(line)
+        logger.info(line)
+
+    print("[INFO] Loading trained registration and risk models...")
+    use_aggl = risk_model_type in AGGL_FORWARD_TYPES and not ablation_cfg.use_multiview
+    nb = device == "cuda"
+
     model_reg = MammoRegNet()
-    if dataset == "CSAW":
+    if path_registration_ckpt:
+        path_reg = path_registration_ckpt
+    elif dataset == "CSAW":
         path_reg = "/storage/CsawCC/NICE-Trans_train_results/model_registration_training_id_125_last_epoch.pth"
     else:
         path_reg = "/storage/EMBED/NICE-Trans_train_results_embed/model_registration_training_id_2_last_epoch.pth"
-    model_reg.load_state_dict(torch.load(path_reg, map_location=device))
+    try:
+        reg_sd = torch.load(path_reg, map_location=device, weights_only=False)
+    except TypeError:
+        reg_sd = torch.load(path_reg, map_location=device)
+    model_reg.load_state_dict(reg_sd)
     model_reg.to(device).eval()
 
-    # Load risk prediction model using the registration model
-    if use_img_feat_alignment == "True":
-        model_risk = CombinedImgAlignmentRiskModel_downsample_img_deformation_field(
-            num_years=5, registration_model=model_reg
-        )
+    roi_kwargs = dict(
+        use_roi_branch=use_roi_branch == "True",
+        roi_topk=int(roi_topk),
+        roi_patch_size=int(roi_patch_size),
+        roi_from_feature=roi_from_feature == "True",
+        diff_map_normalize=diff_map_normalize,
+        roi_aggregation=roi_aggregation,
+        roi_fused_mlp=roi_fused_mlp == "True",
+        roi_importance_mode=roi_importance_mode,
+        roi_pair_encoding=roi_pair_encoding,
+        roi_time_conditioning=roi_time_conditioning == "True",
+    )
+    aggl_kw = dict(
+        aggl_use_roi=aggl_use_roi,
+        aggl_use_asymmetry=aggl_use_asymmetry,
+        aggl_use_timedecay=aggl_use_timedecay,
+        aggl_roi_top_k=aggl_roi_top_k,
+        aggl_roi_size=aggl_roi_size,
+        aggl_lambda_pixel=aggl_lambda_pixel,
+        aggl_lambda_feature=aggl_lambda_feature,
+        aggl_time_decay_gamma=aggl_time_decay_gamma,
+        aggl_local_encoder_type=aggl_local_encoder_type,
+        aggl_roi_pooling=aggl_roi_pooling,
+    )
+    model_risk, model_backend = build_imgalign_risk_model(
+        ablation_cfg,
+        model_reg,
+        num_years=5,
+        use_img_feat_alignment=use_img_feat_alignment == "True",
+        roi_kwargs=roi_kwargs,
+        aggl_kwargs=aggl_kw,
+    )
+
+    try:
+        sd = torch.load(path_model, map_location=device, weights_only=False)
+    except TypeError:
+        sd = torch.load(path_model, map_location=device)
+
+    if ablation_cfg.use_multiview or use_aggl or ablation_cfg.use_roi_branch:
+        try:
+            model_risk.load_state_dict(sd, strict=True)
+        except RuntimeError as e:
+            print(f"[WARN] load_state_dict strict=True failed ({e!s}); retrying strict=False.")
+            model_risk.load_state_dict(sd, strict=False)
     else:
-        model_risk = CombinedImgAlignmentRiskModel(
-            num_years=5, registration_model=model_reg
-        )
-    model_risk.load_state_dict(torch.load(path_model, map_location=device))
+        model_risk.load_state_dict(sd, strict=True)
     model_risk.to(device).eval()
 
     print("[INFO] Evaluating on test dataset...")
 
-    # Initialize accumulators
     predictions, event_times, event_observed, density_categories = [], [], [], []
     njd_values, test_running_njd_value, counter = [], 0.0, 0
+    fwd_time_total = 0.0
+    n_fwd_batches = 0
+    if nb:
+        torch.cuda.reset_peak_memory_stats()
 
     with torch.inference_mode():
         for batch in test_loader:
-            torch.cuda.empty_cache()
+            time_gap = batch["time_gap"].to(device, non_blocking=nb)
 
-            # Input preparation
-            img_curr = batch["current_image"].to(device, dtype=torch.float32)
-            img_prev = batch["previous_image"].to(device, dtype=torch.float32)
-            time_gap = batch["time_gap"].to(device)
+            t0 = time.perf_counter()
+            outputs = forward_risk_model(
+                model_risk,
+                model_backend,
+                batch,
+                time_gap,
+                device,
+                nb,
+                aggl_forward=use_aggl,
+            )
+            if nb:
+                torch.cuda.synchronize()
+            fwd_time_total += time.perf_counter() - t0
+            n_fwd_batches += 1
 
-            # Forward pass
-            outputs = model_risk(img_curr, img_prev, time_gap)
             risk_pred = outputs["risk_prediction"]["pred_fused"]
             predictions.append(risk_pred.cpu().numpy())
             event_observed.append(batch["event_observed"].cpu().numpy())
             event_times.append(batch["event_times"].cpu().numpy())
             density_categories.append(batch["density"])
 
-            # Deformation field analysis
-            deformation_field = outputs["deformation_field"]
-            for i in range(deformation_field.shape[0]):
-                counter += 1
-                df = deformation_field[i].unsqueeze(0).detach().cpu().permute(0, 2, 3, 1)
+            if model_backend == "single_view" and "deformation_field" in outputs:
+                deformation_field = outputs["deformation_field"]
+                for i in range(deformation_field.shape[0]):
+                    counter += 1
+                    df_ds = F.interpolate(
+                        deformation_field[i].unsqueeze(0),
+                        size=(32, 16),
+                        mode="bilinear",
+                        align_corners=True,
+                    ).detach().cpu()
+                    df_ds[0, 0, :, :] *= (16 / 512)
+                    df_ds[0, 1, :, :] *= (32 / 1024)
+                    df_ds = df_ds.permute(0, 2, 3, 1).numpy()
 
-                # Downsample and scale the deformation field
-                df_ds = F.interpolate(
-                    deformation_field[i].unsqueeze(0),
-                    size=(32, 16),
-                    mode="bilinear",
-                    align_corners=True,
-                ).detach().cpu()
-                df_ds[0, 0, :, :] *= (16 / 512)  # x-direction
-                df_ds[0, 1, :, :] *= (32 / 1024)  # y-direction
-                df_ds = df_ds.permute(0, 2, 3, 1).numpy()
+                    njd = NJD_percentage(df_ds)
+                    jac_det = NJD().get_Ja(df_ds)
+                    test_running_njd_value += njd
+                    njd_values.append(njd)
 
-                # NJD & Jacobian computation
-                njd = NJD_percentage(df_ds)
-                jac_det = NJD().get_Ja(df_ds)
-                test_running_njd_value += njd
-                njd_values.append(njd)
+                    if save_deformation_plots:
+                        plot_deformation_field(
+                            batch["current_image_id"][i],
+                            batch["previous_image_id"][i],
+                            njd,
+                            out_dir,
+                            df_ds.squeeze(),
+                            jac_det,
+                        )
 
-                # Plot deformation field
-                plot_deformation_field(
-                    batch["current_image_id"][i],
-                    batch["previous_image_id"][i],
-                    njd,
-                    out_dir,
-                    df_ds.squeeze(),
-                    jac_det,
-                )
+            del outputs
 
-            del outputs  # free up memory
-
-    # Metric calculations
     print("[INFO] Computing evaluation metrics...")
-    njd_test = test_running_njd_value / counter
-    njd_ci = bootstrap_confidence_interval(np.array(njd_values))
+    if counter > 0:
+        njd_test = test_running_njd_value / counter
+        njd_ci = bootstrap_confidence_interval(np.array(njd_values))
+    else:
+        njd_test = float("nan")
+        njd_ci = (float("nan"), float("nan"))
 
     predictions = np.concatenate(predictions, axis=0)
     event_times = np.concatenate(event_times, axis=0)
@@ -251,21 +331,38 @@ def test_img_alignment_risk_pred_combined_train(
     mean_c_index, c_index_ci = bootstrap_c_index(event_times, predictions, event_observed, censoring_dist)
     auc_summary = bootstrap_auc(event_times, predictions, event_observed)
     auc_by_density = bootstrap_auc_by_density(event_times, predictions, event_observed, density_categories)
-    c_index_by_density = bootstrap_c_index_by_density(event_times, predictions, event_observed, density_categories, censoring_dist)
+    c_index_by_density = bootstrap_c_index_by_density(
+        event_times, predictions, event_observed, density_categories, censoring_dist
+    )
 
-    # Format AUCs
     auc_bootstrap_formatted = {
         f"{year}": {"Mean": mean_auc, "95% CI": ci}
         for year, (mean_auc, ci) in auc_summary.items()
     }
 
-    # Log results
+    peak_mb = None
+    if nb:
+        peak_mb = float(torch.cuda.max_memory_allocated() / (1024.0**2))
+
     results = {
+        "risk_model_type": risk_model_type,
+        "ablation": ablation_cfg.to_dict(),
+        "experiment_slug": ablation_cfg.experiment_slug,
         "C-index": {"Mean": mean_c_index, "95% CI": c_index_ci},
         "Yearly AUCs": auc_bootstrap_formatted,
         "AUC by density categories": auc_by_density,
         "C index by density categories": c_index_by_density,
         "NJD": {"Mean": njd_test, "95% CI": njd_ci},
+        "inference": {
+            "mean_forward_seconds_per_batch": fwd_time_total / max(n_fwd_batches, 1),
+            "num_batches": n_fwd_batches,
+            "peak_gpu_memory_mb": peak_mb,
+        },
+        "Yearly AUC numeric means": {
+            str(y): float(v["Mean"])
+            for y, v in auc_bootstrap_formatted.items()
+            if isinstance(v.get("Mean"), (float, int))
+        },
     }
 
     logger.info(f"[RESULTS] Evaluation Summary:\n{results}")

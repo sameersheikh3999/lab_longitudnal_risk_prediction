@@ -4,6 +4,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from src.models.temporal_diff_roi import fuse_features
+
 
 class ContinuousPosEncoding(nn.Module):
     def __init__(self, dim, drop=0.1, maxtime=5, num_steps=100):
@@ -40,6 +42,9 @@ class ContinuousPosEncoding(nn.Module):
         Returns:
             Tensor: Time-encoded input of shape (N, B, C).
         """
+        # Dataloader may supply float64 time gaps; mix with float32 `xs` + `pe` would promote
+        # the sum to double and break Linear modules that use float32 weights.
+        times = times.to(device=xs.device, dtype=xs.dtype)
         times = torch.clamp(times, 0, self.maxtime) * (self.num_steps - 1) / self.maxtime
         t_floor = torch.floor(times).long()
         t_ceil = torch.ceil(times).long()
@@ -78,6 +83,7 @@ class CumulativeProbabilityLayer(nn.Module):
         Returns:
             Tensor: Cumulative probability over time (B, T)
         """
+        x = x.to(dtype=self.hazard_fc.weight.dtype)
         B = x.size(0)
         raw_hazards = self.relu(self.hazard_fc(x))  # (B, T)
         base_hazard = self.base_hazard_fc(x)        # (B, 1)
@@ -141,6 +147,72 @@ class TemporalRiskPredictionWithCumulativeProbLayer(nn.Module):
             "pred_pri": torch.sigmoid(self.cumulative_prob_layer_pri(f_pri_flat)),
         }
         return pred
+
+
+class TemporalRiskPredictionWithCumulativeProbLayerROIBranch(nn.Module):
+    """
+    Fused output uses concat(
+        f_cur, f_pri_aligned, time-encoded global f_diff, f_roi_aggregated
+    ) with an optional MLP; cur/pri heads match the alignment baseline.
+    """
+
+    def __init__(self, num_years=5, time_encoding_dim=512, fused_mlp: bool = True):
+        super().__init__()
+        self.positional_encoding = ContinuousPosEncoding(dim=time_encoding_dim)
+        nf = 4 * 512
+        self.cumulative_prob_layer_fused = CumulativeProbabilityLayer(
+            num_features=nf, max_followup=num_years + 1
+        )
+        self.cumulative_prob_layer_cur = CumulativeProbabilityLayer(
+            num_features=512, max_followup=num_years + 1
+        )
+        self.cumulative_prob_layer_pri = CumulativeProbabilityLayer(
+            num_features=512, max_followup=num_years + 1
+        )
+        if fused_mlp:
+            self.fused_mlp = nn.Sequential(
+                nn.Linear(nf, nf),
+                nn.ReLU(inplace=True),
+                nn.Dropout(0.1),
+            )
+        else:
+            self.fused_mlp = None
+
+    def forward(
+        self,
+        f_cur,
+        f_pri,
+        f_pri_aligned,
+        f_diff_global_map,
+        f_roi_agg,
+        time_gap,
+    ):
+        """
+        f_diff_global_map: (B, 512, H, W) — e.g. f_cur - f_pri_aligned (signed).
+        f_roi_agg: (B, 512) ROI-pooled context.
+        """
+        # Keep fused branch dtype stable (float32) even if time_gap arrives as float64.
+        target_dtype = f_cur.dtype
+        fdg = F.adaptive_avg_pool2d(f_diff_global_map, 1).flatten(1).to(target_dtype)
+        time_gap = time_gap.to(device=fdg.device, dtype=fdg.dtype)
+        fdg_t = self.positional_encoding(
+            fdg.unsqueeze(0), time_gap
+        ).squeeze(0).to(target_dtype)
+
+        f_cur_p = F.adaptive_avg_pool2d(f_cur, 1).flatten(1).to(target_dtype)
+        f_pa_p = F.adaptive_avg_pool2d(f_pri_aligned, 1).flatten(1).to(target_dtype)
+        f_pri_p = F.adaptive_avg_pool2d(f_pri, 1).flatten(1).to(target_dtype)
+        f_roi_agg = f_roi_agg.to(target_dtype)
+
+        fused = fuse_features(f_cur_p, f_pa_p, fdg_t, f_roi_agg).to(target_dtype)
+        if self.fused_mlp is not None:
+            fused = self.fused_mlp(fused)
+
+        return {
+            "pred_fused": torch.sigmoid(self.cumulative_prob_layer_fused(fused)),
+            "pred_cur": torch.sigmoid(self.cumulative_prob_layer_cur(f_cur_p)),
+            "pred_pri": torch.sigmoid(self.cumulative_prob_layer_pri(f_pri_p)),
+        }
 
 
 class TemporalRiskPredictionWithCumulativeProbLayer_no_alignment(nn.Module):

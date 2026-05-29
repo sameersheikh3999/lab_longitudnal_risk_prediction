@@ -1,0 +1,30 @@
+# Reference defaults for breast cancer risk training (mirror argparse in main_train_risk_prediction.py).
+# CLI flags override these when you copy values into your shell scripts.
+
+risk_model_type: classic   # classic | baseline_alignment | alignment_roi | alignment_roi_asymmetry | alignment_roi_asymmetry_timedecay
+use_img_alignment: "True"
+path_registration_ckpt: ""   # required on local machines
+
+# Classic ImgAlign ROI branch (temporal_diff_roi path)
+use_roi_branch: "False"
+roi_topk: 3
+roi_patch_size: 64
+
+# Thesis AGGL
+aggl_roi_top_k: 4
+aggl_roi_size: 224
+aggl_lambda_pixel: 1.0
+aggl_lambda_feature: 0.0
+aggl_time_decay_gamma: 0.5
+aggl_local_encoder_type: resnet18
+aggl_roi_pooling: attention   # mean | attention
+risk_use_roi: auto             # auto | True | False
+risk_use_asymmetry: auto
+risk_use_timedecay: auto
+
+risk_use_amp: false            # AGGL: default off; classic path uses --no_amp
+save_roi_visualizations: false
+return_contralateral_asymmetry: auto   # EMBED only
+
+batch_size: 14
+learning_rate: 1.0e-4

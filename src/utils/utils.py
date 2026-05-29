@@ -24,12 +24,22 @@ def get_risk_loss_BCE(pred, y_true, y_mask):
     Returns:
     - loss: The computed BCE loss.
     """
+    eps = 1e-6
+    pred = pred.float()
+    pred = torch.nan_to_num(pred, nan=0.5, posinf=1.0 - eps, neginf=eps)
+    pred = pred.clamp(eps, 1.0 - eps)
 
-    y_mask = y_mask.to(pred.device)
-    y_true = y_true.to(pred.device)
+    y_mask = y_mask.to(pred.device).float()
+    y_mask = torch.nan_to_num(y_mask, nan=0.0, posinf=1.0, neginf=0.0).clamp(min=0.0)
+
+    y_true = y_true.to(pred.device).float()
+    y_true = torch.nan_to_num(y_true, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+    mask_sum = torch.sum(y_mask)
+    if mask_sum <= 0:
+        return pred.sum() * 0.0
     masked_loss = F.binary_cross_entropy(
-        pred, y_true.float(), weight=y_mask.float(), size_average=False
-    ) / torch.sum(y_mask.float())
+        pred, y_true, weight=y_mask, reduction="sum"
+    ) / mask_sum
     return masked_loss
 
 
@@ -329,6 +339,20 @@ def print_results(results):
                 print(f"  {sub_key}: {sub_value}")
         else:
             print(f"{key}: {value}")
+
+
+def mean_yearly_auc(aucs_per_year):
+    """
+    Macro-average of yearly landmark AUC values (numeric entries only).
+    Ignores years where AUC could not be computed ('NA').
+    """
+    vals = []
+    for _k, v in sorted(aucs_per_year.items()):
+        if isinstance(v, (int, float)) and not (isinstance(v, float) and np.isnan(v)):
+            vals.append(float(v))
+    if not vals:
+        return float("nan")
+    return float(np.mean(vals))
 
 
 def compute_auc_x_year_auc(probs, censor_times, golds):
